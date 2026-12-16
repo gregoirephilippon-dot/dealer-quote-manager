@@ -1,5 +1,5 @@
 from database import get_connection
-from price_catalog_model import lookup_part
+from price_list_versioning import catalog_sql
 
 
 def _to_float(value, default=0.0):
@@ -20,6 +20,87 @@ def _norm(value):
     if value is None:
         return ""
     return str(value).strip()
+
+
+
+class CatalogOptionError(RuntimeError):
+    """An obsolete DSP option must not enter a quote calculation."""
+
+
+def is_open_draft(conn, quote_id):
+    row = conn.execute("""SELECT status, EXISTS(
+        SELECT 1 FROM contracts c WHERE c.quote_id=q.id
+        AND COALESCE(c.status,'') <> 'draft') FROM quotes q WHERE q.id=?""", (quote_id,)).fetchone()
+    return bool(row and row[0] == "draft" and not row[1])
+
+
+def _catalog_item(conn, catalog, reference):
+    if not reference:
+        return None
+    return conn.execute(f"SELECT * FROM {catalog} WHERE part_no=?", (reference,)).fetchone()
+
+
+def _known_catalog_reference(conn, reference):
+    # Membership only, never read an archived price for a draft.
+    return bool(reference and conn.execute(
+        "SELECT 1 FROM price_list_items WHERE part_no=? LIMIT 1", (reference,)
+    ).fetchone())
+
+
+def _obsolete(reference):
+    return CatalogOptionError(
+        f"Reference DSP {reference} indisponible dans la Price List active. "
+        "Corrigez ou supprimez cette option avant de recalculer."
+    )
+
+
+def refresh_open_draft_options(conn, quote_id, *, check_only=False):
+    """Reprice only DSP-backed included options; manual and protected data are untouched.
+
+    check_only is used before the acceptance transition, where previously
+    computed options must already agree with the active version. No commits.
+    """
+    if not is_open_draft(conn, quote_id):
+        return
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(quote_services)")}
+    if not {"option_reference", "option_catalog_source", "option_discount_code"}.issubset(columns):
+        return
+    catalog = catalog_sql(conn, quote_id)
+    updates = []
+    for row in conn.execute("""SELECT id, option_reference, option_catalog_source,
+        option_discount_code, unit_price, service_name, source_excel
+        FROM quote_services WHERE quote_id=? AND service_group='Options' AND included=1""", (quote_id,)):
+        reference = _norm(row["option_reference"])
+        if not reference:
+            if _norm(row["option_catalog_source"]):
+                raise _obsolete("(vide)")
+            continue
+        # A manual option outside the DSP catalog is still supported. Do not
+        # transform a previously manual price into a catalog price silently.
+        catalog_backed = bool(_norm(row["option_catalog_source"]))
+        item = _catalog_item(conn, catalog, reference)
+        if not item:
+            if catalog_backed or _known_catalog_reference(conn, reference):
+                raise _obsolete(reference)
+            continue
+        if not catalog_backed:
+            # Genuine manual rows remain manual. A known DSP reference must
+            # be refreshed explicitly from Options before acceptance/recalc.
+            raise CatalogOptionError(f"Reference DSP {reference}: actualisez les options avant le recalcul.")
+        values = (item["description"] or "", float(item["price_excl_vat"]),
+                  item["discount_code"] or "", item["source_file"] or "DSP price")
+        old = (row["service_name"] or "", float(row["unit_price"] or 0),
+               row["option_discount_code"] or "", row["option_catalog_source"] or "")
+        if old != values:
+            if check_only:
+                raise CatalogOptionError(f"Reference DSP {reference}: actualisez et recalculez les options avec la Price List active avant de changer le statut.")
+            updates.append((*values, row["id"], quote_id))
+    # Validate all rows before touching any row. The same pricing formula in
+    # apply_pricing will recompute calculated_price afterwards.
+    if updates:
+        conn.executemany("""UPDATE quote_services SET service_name=?, unit_price=?,
+            option_discount_code=?, option_catalog_source=?, source_excel=''
+            WHERE id=? AND quote_id=?""", updates)
 
 
 def ensure_option_schema():
@@ -194,6 +275,9 @@ def update_options_from_form(quote_id, form_data):
     ensure_option_schema()
 
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        draft = is_open_draft(conn, quote_id)
+        catalog = catalog_sql(conn, quote_id)
         labour_rate = _get_quote_labour_rate(conn, quote_id)
         travel_fee = _get_travel_fee(
             conn,
@@ -202,7 +286,7 @@ def update_options_from_form(quote_id, form_data):
 
         rows = conn.execute(
             """
-            SELECT id, service_id
+            SELECT id, service_id, option_reference, option_catalog_source
             FROM quote_services
             WHERE quote_id = ?
               AND service_group = 'Options'
@@ -226,7 +310,11 @@ def update_options_from_form(quote_id, form_data):
             extra_travel = _norm(form_data.get(f"extra_travel_{option_id}", "Exclude")) or "Exclude"
             notes = _norm(form_data.get(f"notes_{option_id}", ""))
 
-            catalog_row = lookup_part(reference)
+            catalog_row = _catalog_item(conn, catalog, reference)
+            if draft and not catalog_row:
+                previous_dsp = bool(_norm(row["option_catalog_source"]))
+                if previous_dsp or _known_catalog_reference(conn, reference):
+                    raise _obsolete(reference or _norm(row["option_reference"]))
 
             if catalog_row:
                 designation = catalog_row["description"] or ""

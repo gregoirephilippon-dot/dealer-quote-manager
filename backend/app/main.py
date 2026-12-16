@@ -13,9 +13,11 @@ from service_catalog import SERVICE_CATALOG
 import app_config as config
 from service_2_2_detail_calculation import apply_service_2_2_detail_calculation
 from pricing_trace_view import get_pricing_result_html
+from option_model import CatalogOptionError, refresh_open_draft_options
 from fluid_catalog import (
     search_engine_oil_catalog_items,
     search_engine_coolant_catalog_items,
+    is_bulk_oil,
 )
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -47,6 +49,19 @@ app = FastAPI(title="Dealer Quote Manager")
 
 config.ensure_storage_dirs()
 app.mount("/logos", StaticFiles(directory=config.LOGO_DIR), name="logos")
+
+
+@app.exception_handler(CatalogOptionError)
+async def catalog_option_error_handler(request: Request, exc: CatalogOptionError):
+    from html import escape
+    import re
+    match = re.match(r"^/quote/(\d+)(?:/|$)", request.url.path)
+    back = f"/quote/{match.group(1)}/services" if match else "/"
+    return HTMLResponse(layout("Price List : option a verifier", f"""
+        <h2>Option catalogue a verifier</h2>
+        <div class="warning">{escape(str(exc))}</div>
+        <p><a class="button" href="{back}">Retour aux options</a></p>
+        """), status_code=409)
 
 
 @app.exception_handler(Exception)
@@ -323,6 +338,23 @@ def get_active_company_name_for_request(request: Request) -> str:
         return identity.get_active_company_name_for_user(email)
 
     return get_active_company_name_for_request(request)
+
+
+def quote_edit_locked(conn, quote_id: int, company_id: int):
+    row = conn.execute("""SELECT q.status, EXISTS (
+        SELECT 1 FROM contracts c WHERE c.quote_id=q.id AND c.company_id=q.company_id
+        AND COALESCE(c.status,'') <> 'draft')
+        FROM quotes q WHERE q.id=? AND q.company_id=?""", (quote_id, company_id)).fetchone()
+    return bool(row and (row[0] == "accepted" or row[1]))
+
+
+def locked_quote_response(quote_id: int):
+    return HTMLResponse(layout("Offre verrouillee", f"""
+        <h2>Offre verrouillee</h2>
+        <div class="warning">Cette offre a ete acceptee ou est rattachee a un contrat en cours. Ses donnees et prestations ne sont plus modifiables.</div>
+        <a class="button" href="/quote/{quote_id}/export">Exports</a>
+        <a class="button secondary" href="/">Retour aux offres</a>
+        """), status_code=403)
 
 
 def get_quote_for_active_company_request(conn, quote_id: int, request: Request):
@@ -1413,6 +1445,7 @@ def home(request: Request):
                        ORDER BY ct.id DESC
                        LIMIT 1
                    ) AS contract_id,
+                   EXISTS(SELECT 1 FROM contracts ct WHERE ct.quote_id=q.id AND ct.company_id=q.company_id AND COALESCE(ct.status,'') <> 'draft') AS protected_contract,
                    COALESCE(c.name, 'Sans société') AS company_name
             FROM quotes q
             LEFT JOIN companies c ON c.id = q.company_id
@@ -1455,6 +1488,12 @@ def home(request: Request):
         dealer_html_link = f'<a class="button secondary" href="/exports/quote_{quote_id}_dealer.html" target="_blank">HTML dealer</a>' if can_view_dealer_exports and dealer_html_path.exists() else ""
 
         status_value = str(row["status"] or "")
+        editing_locked = status_value == "accepted" or bool(row["protected_contract"])
+        editable_actions = (
+            f'<a class="button green" href="/quote/{quote_id}/inputs">Donnees</a>'
+            f'<a class="button" href="/quote/{quote_id}/services">Construire l\'offre</a>'
+            if not editing_locked else ""
+        )
 
         status_label = (
             "Brouillon"
@@ -1482,15 +1521,7 @@ def home(request: Request):
             <td><strong>{selling_per_hour_txt}</strong></td>
             <td><strong>{margin_percent_txt}</strong></td>
             <td class="actions">
-                <a class="button green"
-                   href="/quote/{quote_id}/inputs">
-                    Donnees
-                </a>
-
-                <a class="button"
-                   href="/quote/{quote_id}/services">
-                    Construire l'offre
-                </a>
+                {editable_actions}
 
                 <a class="button secondary"
                    href="/quote/{quote_id}/export">
@@ -1508,7 +1539,7 @@ def home(request: Request):
 
                 {
                     f'<a class="button danger" href="/quote/{quote_id}/archive/confirm">Archiver</a>'
-                    if status_value in ['draft', 'sent', 'refused']
+                    if status_value in ['draft', 'sent', 'refused'] and not editing_locked
                     else ''
                 }
 
@@ -2279,13 +2310,15 @@ def quote_inputs_page(quote_id: int, request: Request):
 
     oil_catalog_items = [
         item
-        for item in search_engine_oil_catalog_items()
+        for item in search_engine_oil_catalog_items(quote_id=quote_id)
         if float(item.get("suggested_packaging_liters") or 0) > 0
+        or item.get("is_bulk")
+        or str(item.get("part_no") or "") == str(quote["oil_catalog_part_no"] or "")
     ]
 
     coolant_catalog_items = [
         item
-        for item in search_engine_coolant_catalog_items()
+        for item in search_engine_coolant_catalog_items(quote_id=quote_id)
         if float(item.get("suggested_packaging_liters") or 0) > 0
     ]
 
@@ -2421,9 +2454,27 @@ def quote_inputs_page(quote_id: int, request: Request):
         price_liter = catalog_price / liters if liters else 0
         selected = "selected" if part_no == selected_oil_part else ""
 
+        if item.get("is_bulk"):
+            oil_options.append(
+                f'<option value="{part_no}" data-price-liter="{catalog_price:.6f}" '
+                f'data-packaging-liters="0" data-oil-bulk="1" {selected}>'
+                f'{part_no} | VRAC | {catalog_price:.2f} EUR/L'
+                f'</option>'
+            )
+            continue
+        if liters <= 0:
+            # Preserve a previously selected reference without overwriting its
+            # manually entered rate. Unknown packaging cannot be auto-priced.
+            disabled = "" if selected else "disabled"
+            oil_options.append(
+                f'<option value="{part_no}" {selected} {disabled}>'
+                f'{part_no} | conditionnement a confirmer | {catalog_price:.2f} EUR'
+                f'</option>'
+            )
+            continue
         oil_options.append(
             f'<option value="{part_no}" '
-            f'data-price-liter="{price_liter:.6f}" {selected}>'
+            f'data-price-liter="{price_liter:.6f}" data-packaging-liters="{liters:g}" {selected}>'
             f'{part_no} | {liters:g} L | '
             f'{catalog_price:.2f} EUR | {price_liter:.2f} EUR/L'
             f'</option>'
@@ -2739,15 +2790,23 @@ def quote_inputs_page(quote_id: int, request: Request):
                 <div class="grid" style="{oil_dim_style}">
                     <label style="grid-column:1 / -1;">
                         Reference huile Volvo
-                        <input type="hidden" name="oil_packaging_liters" value="{oil_packaging_liters:g}">
+                        <input type="hidden" id="oil_packaging_liters" name="oil_packaging_liters" value="{oil_packaging_liters:g}">
                         <select
                             id="oil_catalog_part_no"
                             name="oil_catalog_part_no"
                             {"disabled" if oil_locked else ""}
                             onchange="
                                 const opt = this.options[this.selectedIndex];
-                                document.getElementById('oil_price_per_liter').value =
-                                    opt.dataset.priceLiter || '';
+                                if (opt.dataset.priceLiter) {{
+                                    document.getElementById('oil_price_per_liter').value = opt.dataset.priceLiter;
+                                    document.getElementById('oil_packaging_liters').value = opt.dataset.packagingLiters;
+                                    if (opt.dataset.oilBulk === '1') {{
+                                        document.getElementById('oil_packaging_mode').value = 'consumed';
+                                    }}
+                                }} else if (!opt.value) {{
+                                    document.getElementById('oil_packaging_liters').value = '0';
+                                    document.getElementById('oil_price_per_liter').value = '';
+                                }}
                                 this.form.submit();
                             "
                         >
@@ -2759,7 +2818,7 @@ def quote_inputs_page(quote_id: int, request: Request):
                         Prix huile / litre
                         <input
                             type="number"
-                            step="0.01"
+                            step="any"
                             id="oil_price_per_liter"
                             name="oil_price_per_liter"
                             value="{fmt_number(quote['oil_price_per_liter'])}"
@@ -2796,16 +2855,16 @@ def quote_inputs_page(quote_id: int, request: Request):
 
                     <label>
                         Mode facturation huile
-                        <select name="oil_packaging_mode" {oil_readonly} onchange="this.form.submit();">
+                        <select id="oil_packaging_mode" name="oil_packaging_mode" {oil_readonly} onchange="this.form.submit();">
                             <option value="consumed" {"selected" if (quote["oil_packaging_mode"] or "consumed") == "consumed" else ""}>
                                 Litres consommes
                             </option>
-                            <option value="package" {"selected" if quote["oil_packaging_mode"] == "package" else ""}>
+                            <option value="package" {"selected" if quote["oil_packaging_mode"] == "package" else ""} {"disabled" if is_bulk_oil(selected_oil_part) else ""}>
                                 Conditionnement complet
                             </option>
                         </select>
                         <small class="muted">
-                            Conditionnement selectionne : {oil_packaging_liters:g} L
+                            Conditionnement selectionne : {"Vrac - prix au litre" if is_bulk_oil(selected_oil_part) else f"{oil_packaging_liters:g} L"}
                         </small>
                     </label>
 
@@ -2876,7 +2935,7 @@ def quote_inputs_page(quote_id: int, request: Request):
                         Prix coolant / litre
                         <input
                             type="number"
-                            step="0.01"
+                            step="any"
                             id="coolant_price_per_liter"
                             name="coolant_price_per_liter"
                             value="{fmt_number(quote['coolant_price_per_liter'])}"
@@ -3283,6 +3342,11 @@ def save_quote_inputs(
         2,
     )
 
+    # Confirmed bulk references are billed by actual litres, not rounded packages.
+    if is_bulk_oil(oil_catalog_part_no):
+        oil_packaging_mode = "consumed"
+        oil_packaging_liters = 0
+
     fluid_total = (
         (oil_price_per_liter or 0) * (oil_service_count or 0) * (oil_quantity_per_service or 0)
         + (
@@ -3299,6 +3363,13 @@ def save_quote_inputs(
 
     total_cost = (total_parts or 0) + (total_labour or 0) + (total_misc or 0)
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if quote_edit_locked(conn, quote_id, int(quote["company_id"])):
+            return locked_quote_response(quote_id)
+        # Never pin a stale option when a draft leaves draft status.
+        # Archiving an existing draft is kept separate from commercial acceptance.
+        if status != "draft" and status != "archived":
+            refresh_open_draft_options(conn, quote_id, check_only=True)
         conn.execute(
             """
             UPDATE quotes
@@ -3366,7 +3437,7 @@ def save_quote_inputs(
              1 if replace_overview_fluids else 0,
              1 if replace_imported_oil else 0,
              1 if replace_imported_coolant else 0,
-             total_cost, currency.strip() or "EUR", quote_id, get_active_company_id_for_request(request)),
+             total_cost, currency.strip() or "EUR", quote_id, int(quote["company_id"])),
         )
         conn.commit()
 
@@ -3376,7 +3447,7 @@ def save_quote_inputs(
     scroll_target = max(0, int(scroll_y or 0))
 
     return RedirectResponse(
-        url=f"/quote/{quote_id}/inputs?scroll_y={scroll_target}",
+        url=(f"/quote/{quote_id}/export" if status == "accepted" else f"/quote/{quote_id}/inputs?scroll_y={scroll_target}"),
         status_code=303,
     )
 
@@ -3580,6 +3651,9 @@ async def save_quote_services(quote_id: int, request: Request):
         scroll_target = 0
 
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if quote_edit_locked(conn, quote_id, int(quote["company_id"])):
+            return locked_quote_response(quote_id)
         services = conn.execute("SELECT * FROM quote_services WHERE quote_id = ?", (quote_id,)).fetchall()
         for s in services:
             row_id = s["id"]
@@ -3622,6 +3696,10 @@ async def save_quote_services(quote_id: int, request: Request):
 
 def regenerate_quote(quote_id):
     run_command([sys.executable, "backend/app/apply_pricing.py", str(quote_id)])
+    generate_quote_documents(quote_id)
+
+
+def generate_quote_documents(quote_id):
     run_command([sys.executable, "backend/app/export_quote_html.py", str(quote_id)])
     run_command([sys.executable, "backend/app/export_quote_pdf.py", str(quote_id)])
     run_command([sys.executable, "backend/app/export_quote_dealer_html.py", str(quote_id)])
@@ -7366,7 +7444,7 @@ def create_contract_page(quote_id: int, request: Request):
 
             <a
                 class="button secondary"
-                href="/quote/{quote_id}/inputs"
+                href="/"
             >
                 Annuler
             </a>
@@ -10406,6 +10484,12 @@ def export_quote(quote_id: int, request: Request):
     dealer_html_path = EXPORT_DIR / f"quote_{quote_id}_dealer.html"
 
     can_view_dealer = can_access_dealer_exports(request)
+    with get_connection() as conn:
+        frozen = quote_edit_locked(conn, quote_id, int(quote["company_id"]))
+    generation_help = (
+        "Offre verrouillee : les documents sont regeneres a partir des montants enregistres, sans recalcul tarifaire."
+        if frozen else "Cette action recalcule l'offre puis regenere les documents client et dealer."
+    )
 
     client_links = ""
 
@@ -10469,8 +10553,7 @@ def export_quote(quote_id: int, request: Request):
         <h3>Generer les documents</h3>
 
         <p>
-            Cette action recalcule l'offre puis regenere
-            les documents client et dealer.
+            {generation_help}
         </p>
 
         <form method="post"
@@ -10529,7 +10612,12 @@ def export_quote_generate(quote_id: int, request: Request):
         if quote is None:
             return quote_access_denied_response(quote_id)
 
-    regenerate_quote(quote_id)
+    with get_connection() as conn:
+        frozen = quote_edit_locked(conn, quote_id, int(quote["company_id"]))
+    if frozen:
+        generate_quote_documents(quote_id)
+    else:
+        regenerate_quote(quote_id)
 
     return RedirectResponse(
         url=f"/quote/{quote_id}/export",
@@ -11211,8 +11299,8 @@ def price_catalog_page(request: Request, q: str = ""):
         <div class="panel">
             <h2>Importer le fichier DSP price</h2>
             <div style="padding:12px; background:#fffaeb; border:1px solid #fedf89; border-radius:12px; margin-bottom:12px;">
-                L’import d’un nouveau fichier DSP price remplace ou actualise le catalogue pièces utilisé
-                pour les recherches de références et les lignes Options / Customizations.
+                L’import active la nouvelle Price List pour les brouillons et les recherches générales.
+                La précédente reste archivée pour les offres et contrats protégés.
             </div>
 
             <form method="post" action="/price-catalog/upload" enctype="multipart/form-data">
@@ -11302,7 +11390,8 @@ async def price_catalog_upload(
 
 def _options_section_html(quote_id: int):
     rows = _opt_get_options(quote_id)
-    catalog = _price_catalog_count()
+    catalog = _price_catalog_count(quote_id=quote_id)
+    from price_catalog_model import lookup_part
 
     if rows:
         option_rows = []
@@ -11314,10 +11403,14 @@ def _options_section_html(quote_id: int):
             reference = row["option_reference"] or ""
 
             found_badge = ""
-            if reference and row["service_name"]:
-                found_badge = "<div class='ok'>trouvé</div>"
-            elif reference:
-                found_badge = "<div class='bad'>non trouvé</div>"
+            if reference:
+                available = lookup_part(reference, quote_id=quote_id)
+                if available:
+                    found_badge = "<div class='ok'>trouvé</div>"
+                elif row["option_catalog_source"]:
+                    found_badge = "<div class='bad'>absente de cette Price List</div>"
+                else:
+                    found_badge = "<div class='bad'>non trouvé / manuel</div>"
 
             option_rows.append(f"""
                 <tr>
@@ -12926,6 +13019,11 @@ async def guard_quote_company_access(request: Request, call_next):
 
         if not identity.quote_belongs_to_company(quote_id, company_id):
             return quote_access_denied_page()
+
+        if re.match(r"^/quote/\d+/(inputs|services|options|packages|package|archive|restore)(?:/|$)", path):
+            with get_connection() as conn:
+                if quote_edit_locked(conn, quote_id, int(company_id)):
+                    return locked_quote_response(quote_id)
 
     return await call_next(request)
 

@@ -3,6 +3,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from database import get_connection
+from price_list_versioning import catalog_sql, import_new
 
 
 def _to_float(value, default=0.0):
@@ -151,45 +152,13 @@ def import_dsp_price_file(excel_path):
             )
         )
 
+    wb.close()
+    if skipped or not records:
+        raise RuntimeError("Catalogue vide ou lignes sans reference")
     with get_connection() as conn:
-        conn.execute("PRAGMA synchronous = OFF")
-        conn.execute("PRAGMA journal_mode = MEMORY")
-
-        conn.executemany(
-            """
-            INSERT INTO price_catalog (
-                part_no,
-                check_digit,
-                description,
-                price_excl_vat,
-                discount_code,
-                unit,
-                product_group,
-                function_group,
-                statistic_no,
-                weight,
-                country_of_origin,
-                source_file,
-                updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(part_no) DO UPDATE SET
-                check_digit = excluded.check_digit,
-                description = excluded.description,
-                price_excl_vat = excluded.price_excl_vat,
-                discount_code = excluded.discount_code,
-                unit = excluded.unit,
-                product_group = excluded.product_group,
-                function_group = excluded.function_group,
-                statistic_no = excluded.statistic_no,
-                weight = excluded.weight,
-                country_of_origin = excluded.country_of_origin,
-                source_file = excluded.source_file,
-                updated_at = CURRENT_TIMESTAMP
-            """,
-            records,
-        )
-
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        import_new(conn, source_file, records)
         conn.commit()
 
     return {
@@ -199,7 +168,7 @@ def import_dsp_price_file(excel_path):
     }
 
 
-def lookup_part(part_no):
+def lookup_part(part_no, quote_id=None):
     ensure_price_catalog_schema()
 
     reference = _norm(part_no)
@@ -208,9 +177,9 @@ def lookup_part(part_no):
 
     with get_connection() as conn:
         row = conn.execute(
-            """
+            f"""
             SELECT *
-            FROM price_catalog
+            FROM {catalog_sql(conn, quote_id)}
             WHERE part_no = ?
             """,
             (reference,),
@@ -219,15 +188,15 @@ def lookup_part(part_no):
     return row
 
 
-def get_catalog_count():
+def get_catalog_count(quote_id=None):
     ensure_price_catalog_schema()
 
     with get_connection() as conn:
-        count = conn.execute("SELECT COUNT(*) FROM price_catalog").fetchone()[0]
+        count = conn.execute(f"SELECT COUNT(*) FROM {catalog_sql(conn, quote_id)}").fetchone()[0]
         last = conn.execute(
-            """
+            f"""
             SELECT source_file, updated_at
-            FROM price_catalog
+            FROM {catalog_sql(conn, quote_id)}
             WHERE source_file IS NOT NULL
             ORDER BY updated_at DESC
             LIMIT 1
@@ -241,16 +210,16 @@ def get_catalog_count():
     }
 
 
-def search_catalog(query, limit=30):
+def search_catalog(query, limit=30, quote_id=None):
     ensure_price_catalog_schema()
 
     q = f"%{_norm(query)}%"
 
     with get_connection() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT part_no, description, price_excl_vat, discount_code
-            FROM price_catalog
+            FROM {catalog_sql(conn, quote_id)}
             WHERE part_no LIKE ?
                OR description LIKE ?
             ORDER BY part_no

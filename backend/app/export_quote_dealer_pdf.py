@@ -1,4 +1,5 @@
 import sys
+import json
 from pathlib import Path
 
 from database import get_connection, init_db
@@ -212,15 +213,40 @@ def get_quote_data(quote_id: int):
         except Exception:
             services = []
 
+        frozen = quote["status"] == "accepted" or bool(conn.execute(
+            """SELECT 1 FROM contracts WHERE quote_id=? AND company_id=?
+               AND COALESCE(status,'') <> 'draft' LIMIT 1""",
+            (quote_id, quote["company_id"]),
+        ).fetchone())
+
     company_id = (
         int(quote["company_id"])
         if quote["company_id"] is not None
         else None
     )
 
-    settings_dict = get_settings_dict(
-        company_id
-    )
+    if frozen:
+        # Never present current dealer settings as historical applied rates.
+        try:
+            trace = json.loads(quote["pricing_trace_json"] or "{}")
+            if not isinstance(trace, dict):
+                trace = {}
+        except (KeyError, IndexError, ValueError, TypeError):
+            trace = {}
+        labour = trace.get("labour")
+        fees = trace.get("fees")
+        labour = labour if isinstance(labour, dict) else {}
+        fees = fees if isinstance(fees, dict) else {}
+        settings_dict = {
+            "labour_margin_percent": labour.get("margin_percent"),
+            "admin_fee_percent": fees.get("admin_percent"),
+            "logistics_fee_percent": fees.get("logistics_percent"),
+            "travel_price_per_km": fees.get("travel_price_per_km"),
+            "travel_hourly_rate": fees.get("travel_hourly_rate"),
+            "equipment_moved_percent": fees.get("equipment_moved_percent"),
+        }
+    else:
+        settings_dict = get_settings_dict(company_id)
 
     return (
         quote,
@@ -790,11 +816,15 @@ def build_pdf(quote, lines, interventions, settings, services, output_path: Path
         story.append(service_table)
 
     story.append(Paragraph("Parametres dealer appliques", styles["Section"]))
+    def setting_label(key, unit):
+        value = settings.get(key, 0)
+        return "Non trace" if value is None else f"{value} {unit}"
+
     settings_rows = [
-        ["Calcul pieces", "Remises DC par famille", "Marge main d'oeuvre", f"{settings.get('labour_margin_percent', 0)} %"],
-        ["Frais admin", f"{settings.get('admin_fee_percent', 0)} %", "Frais logistique", f"{settings.get('logistics_fee_percent', 0)} %"],
-        ["Tarif kilometrique", f"{settings.get('travel_price_per_km', 0)} EUR/km", "Taux horaire trajet", f"{settings.get('travel_hourly_rate', 0)} EUR/h"],
-        ["Majoration materiel deplace", f"{settings.get('equipment_moved_percent', 0)} %", "Indexations", "Annuel/cumulatif"],
+        ["Calcul pieces", "Remises DC par famille", "Marge main d'oeuvre", setting_label("labour_margin_percent", "%")],
+        ["Frais admin", setting_label("admin_fee_percent", "%"), "Frais logistique", setting_label("logistics_fee_percent", "%")],
+        ["Tarif kilometrique", setting_label("travel_price_per_km", "EUR/km"), "Taux horaire trajet", setting_label("travel_hourly_rate", "EUR/h")],
+        ["Majoration materiel deplace", setting_label("equipment_moved_percent", "%"), "Indexations", "Annuel/cumulatif"],
     ]
     add_kv_table(story, settings_rows)
 

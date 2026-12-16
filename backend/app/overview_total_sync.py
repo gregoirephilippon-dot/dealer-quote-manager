@@ -28,41 +28,74 @@ def read_overview_column_c_totals(excel_path):
     if not excel_path.exists():
         raise FileNotFoundError(f"Fichier Excel introuvable : {excel_path}")
 
-    workbook = load_workbook(excel_path, data_only=True, read_only=True)
+    with excel_path.open("rb") as excel_stream:
+        workbook = load_workbook(excel_stream, data_only=True, read_only=True)
+        try:
+            sheet_name = next(
+                (
+                    name for name in ("Overview", "Présentation", "Presentation")
+                    if name in workbook.sheetnames
+                ),
+                None,
+            )
 
-    if "Overview" not in workbook.sheetnames:
-        raise RuntimeError("Onglet Overview introuvable dans le fichier Excel.")
+            if sheet_name is None:
+                raise RuntimeError("Onglet Overview / Présentation introuvable.")
 
-    sheet = workbook["Overview"]
-    found = {}
+            sheet = workbook[sheet_name]
+            found = {}
 
-    for row in range(1, sheet.max_row + 1):
-        label = sheet.cell(row=row, column=1).value
-        value = sheet.cell(row=row, column=3).value
+            for row in range(1, sheet.max_row + 1):
+                label = sheet.cell(row=row, column=1).value
+                value = sheet.cell(row=row, column=3).value
 
-        if label is None:
-            continue
+                if label is None:
+                    continue
 
-        key = str(label).strip().lower()
-        numeric_value = _to_number(value)
+                import unicodedata
 
-        if key in ("parts", "labour", "labor", "misc", "total"):
-            found[key] = numeric_value
+                key = str(label).lower().replace("œ", "oe")
+                key = "".join(
+                    c for c in unicodedata.normalize("NFD", key)
+                    if unicodedata.category(c) != "Mn"
+                )
+                key = (
+                    key.replace("'", "")
+                       .replace("’", "")
+                       .replace("-", "")
+                       .replace(" ", "")
+                       .strip()
+                )
 
-    parts = found.get("parts")
-    labour = found.get("labour", found.get("labor"))
-    misc = found.get("misc")
-    total = found.get("total")
+                aliases = {
+                    "pieces": "parts",
+                    "maindoeuvre": "labour",
+                    "labor": "labour",
+                    "divers": "misc",
+                }
 
-    if total is None:
-        raise RuntimeError("Total Overview colonne C introuvable.")
+                key = aliases.get(key, key)
+                numeric_value = _to_number(value)
 
-    return {
-        "parts": parts or 0.0,
-        "labour": labour or 0.0,
-        "misc": misc or 0.0,
-        "total": total,
-    }
+                if key in ("parts", "labour", "misc", "total"):
+                    found[key] = numeric_value
+
+            parts = found.get("parts")
+            labour = found.get("labour", found.get("labor"))
+            misc = found.get("misc")
+            total = found.get("total")
+
+            if total is None:
+                raise RuntimeError("Total Overview colonne C introuvable.")
+
+            return {
+                "parts": parts or 0.0,
+                "labour": labour or 0.0,
+                "misc": misc or 0.0,
+                "total": total,
+            }
+        finally:
+            workbook.close()
 
 
 def apply_overview_total_to_service_2_2(quote_id, excel_path):

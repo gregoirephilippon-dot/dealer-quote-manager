@@ -2,6 +2,8 @@ import json
 import math
 import sys
 from database import get_connection, init_db
+from price_list_versioning import catalog_sql
+from option_model import refresh_open_draft_options
 from settings import get_settings_dict
 from dealer_discount_settings import ensure_dealer_discount_schema
 
@@ -109,11 +111,11 @@ def enrich_quote_lines_discount_codes_from_catalog(conn, quote_id: int):
 
     try:
         conn.execute(
-            """
+            f"""
             UPDATE quote_lines
             SET discount_code = (
                 SELECT pc.discount_code
-                FROM price_catalog pc
+                FROM {catalog_sql(conn, quote_id)} pc
                 WHERE TRIM(pc.part_no) = TRIM(quote_lines.part_number)
                   AND pc.discount_code IS NOT NULL
                   AND TRIM(pc.discount_code) <> ''
@@ -125,7 +127,7 @@ def enrich_quote_lines_discount_codes_from_catalog(conn, quote_id: int):
               AND TRIM(part_number) <> ''
               AND EXISTS (
                 SELECT 1
-                FROM price_catalog pc
+                FROM {catalog_sql(conn, quote_id)} pc
                 WHERE TRIM(pc.part_no) = TRIM(quote_lines.part_number)
                   AND pc.discount_code IS NOT NULL
                   AND TRIM(pc.discount_code) <> ''
@@ -405,6 +407,7 @@ def calculate_catalog_fluid_prices(
     part_no,
     catalog_total,
     company_id=None,
+    quote_id=None,
 ):
     """
     Applique aux fluides la meme logique DC que les pieces :
@@ -433,9 +436,9 @@ def calculate_catalog_fluid_prices(
         return result
 
     row = conn.execute(
-        """
+        f"""
         SELECT discount_code
-        FROM price_catalog
+        FROM {catalog_sql(conn, quote_id)}
         WHERE TRIM(part_no) = ?
         LIMIT 1
         """,
@@ -491,6 +494,13 @@ def calculate_catalog_fluid_prices(
 
 def apply_pricing(quote_id: int):
     init_db()
+
+    # The legacy pricing engine opens separate settings/discount write
+    # connections. Close this small preflight transaction first.
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        refresh_open_draft_options(conn, quote_id)
+        conn.commit()
 
     with get_connection() as conn:
         ensure_quote_fluid_columns(conn)
@@ -652,6 +662,7 @@ def apply_pricing(quote_id: int):
             quote_value(quote, "oil_catalog_part_no", ""),
             oil_calculated_total,
             company_id=company_id,
+            quote_id=quote_id,
         )
 
         coolant_catalog_pricing = calculate_catalog_fluid_prices(
@@ -659,6 +670,7 @@ def apply_pricing(quote_id: int):
             quote_value(quote, "coolant_catalog_part_no", ""),
             coolant_calculated_total,
             company_id=company_id,
+            quote_id=quote_id,
         )
 
         oil_additional_discount_percent = max(
@@ -782,7 +794,7 @@ def apply_pricing(quote_id: int):
         total_parts = dealer_parts_total
 
         parts_rows = conn.execute(
-            """
+            f"""
             SELECT
                 ql.part_number,
                 ql.description,
@@ -796,7 +808,7 @@ def apply_pricing(quote_id: int):
                 pc.product_group,
                 pc.source_file AS catalog_source
             FROM quote_lines ql
-            LEFT JOIN price_catalog pc
+            LEFT JOIN {catalog_sql(conn, quote_id)} pc
                 ON TRIM(pc.part_no) = TRIM(ql.part_number)
             WHERE ql.quote_id = ?
             ORDER BY ql.id
