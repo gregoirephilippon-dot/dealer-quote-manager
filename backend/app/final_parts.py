@@ -101,10 +101,7 @@ def _is_imported_coolant(line):
     ).strip()
 
     return (
-        description in {
-            "coolant",
-            "volvo coolant ready mixed",
-        }
+        description in {"coolant", "volvo coolant ready mixed"}
         or part_number in IMPORTED_COOLANT_PART_NUMBERS
     )
 
@@ -187,6 +184,14 @@ def build_final_parts(quote, lines):
         _value(quote, "replace_imported_coolant", 0)
     )
 
+    lines = list(lines)
+    imported_oil = any(_float(_value(line, "quantity")) > 0 and _is_imported_oil(line) for line in lines)
+    imported_coolant = any(
+        _float(_value(line, "quantity")) > 0
+        and (_normalized(_value(line, "description")) == "volvo coolant ready mixed"
+             or str(_value(line, "part_number", "") or "").strip() in IMPORTED_COOLANT_PART_NUMBERS)
+        for line in lines
+    )
     final_lines = []
 
     for source_line in lines:
@@ -221,7 +226,7 @@ def build_final_parts(quote, lines):
     # HUILE FINALE
     # --------------------------------------------------------
 
-    if replace_oil:
+    if replace_oil or not imported_oil:
         service_count = _float(
             _value(quote, "oil_service_count", 0)
         )
@@ -272,7 +277,7 @@ def build_final_parts(quote, lines):
     # LIQUIDE DE REFROIDISSEMENT FINAL
     # --------------------------------------------------------
 
-    if replace_coolant:
+    if replace_coolant or not imported_coolant:
         part_number = str(
             _value(
                 quote,
@@ -358,3 +363,25 @@ def build_final_parts(quote, lines):
             )
 
     return final_lines
+
+
+def build_client_parts(quote, lines, services=()):
+    """Document-only projection: no catalog lookup, repricing or DB writes."""
+    final = build_final_parts(quote, lines)
+    for service in services:
+        if _value(service, "service_group") != "Options" or not _value(service, "included", 0):
+            continue
+        description = str(_value(service, "service_name", "") or "").strip()
+        quantity = _float(_value(service, "quantity"))
+        if not description or quantity <= 0:
+            continue
+        final.append({
+            "description": description,
+            "quantity": quantity,
+            "component": "Option",
+            "part_number": str(_value(service, "option_reference", "") or ""),
+            "unit_price": 0,
+            "total_price": 0,
+            "_client_option": True,
+        })
+    return final

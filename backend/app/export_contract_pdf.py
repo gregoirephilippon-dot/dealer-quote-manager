@@ -4,6 +4,8 @@ from pathlib import Path
 
 from database import get_connection, init_db
 from export_quote_pdf import get_company_branding, company_identity_html
+from final_parts import build_client_parts
+from client_translation import translate_service_name_for_client
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -89,6 +91,18 @@ def get_contract_pdf_data(contract_id):
             (contract["quote_id"],),
         ).fetchall()
 
+        quote = conn.execute(
+            "SELECT * FROM quotes WHERE id=? AND company_id=?",
+            (contract["quote_id"], contract["company_id"]),
+        ).fetchone()
+        if quote is None:
+            raise ValueError("Offre contractuelle introuvable.")
+        lines = conn.execute(
+            "SELECT * FROM quote_lines WHERE quote_id=? ORDER BY id",
+            (contract["quote_id"],),
+        ).fetchall()
+        final_lines = build_client_parts(quote, lines, services)
+
         cgv = None
         cgdv = None
 
@@ -120,7 +134,7 @@ def get_contract_pdf_data(contract_id):
                 ),
             ).fetchone()
 
-    return contract, interventions, services, cgv, cgdv
+    return contract, interventions, services, cgv, cgdv, final_lines
 
 
 def build_styles():
@@ -313,7 +327,7 @@ def terms_story(story, title, term, styles):
 
 
 def export_contract_pdf(contract_id):
-    contract, interventions, services, cgv, cgdv = get_contract_pdf_data(
+    contract, interventions, services, cgv, cgdv, final_lines = get_contract_pdf_data(
         contract_id
     )
 
@@ -461,7 +475,7 @@ def export_contract_pdf(contract_id):
         for service in services:
             service_data.append(
                 [
-                    safe_text(service["service_id"]),
+                    "Option" if service["service_group"] == "Options" else safe_text(service["service_id"]),
                     Paragraph(
                         safe_text(service["service_name"]),
                         styles["ContractSmall"],
@@ -498,6 +512,26 @@ def export_contract_pdf(contract_id):
         )
 
         story.append(service_table)
+
+    if final_lines:
+        story.append(Paragraph("Détail des éléments inclus", styles["ContractSection"]))
+        detail = [["Description", "Quantité"]]
+        for line in final_lines:
+            description = translate_service_name_for_client(str(line["description"] or ""))
+            detail.append([
+                Paragraph(safe_text(description), styles["ContractSmall"]),
+                number(line["quantity"], " L" if line.get("_final_generated") else ""),
+            ])
+        detail_table = Table(detail, colWidths=[145 * mm, 31 * mm], repeatRows=1)
+        detail_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#102033")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#D1D5DB")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        story.append(detail_table)
 
     story.append(Paragraph("Planning contractuel", styles["ContractSection"]))
 

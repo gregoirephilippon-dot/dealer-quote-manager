@@ -6,7 +6,7 @@ from html import escape
 
 from database import get_connection, init_db
 from client_translation import translate_service_name_for_client
-from final_parts import build_final_parts
+from final_parts import build_client_parts
 
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -176,7 +176,7 @@ def get_quote(quote_id: int):
         ).fetchone()
 
         if quote is None:
-            return None, [], []
+            return None, [], [], []
 
         lines = conn.execute(
             """
@@ -198,7 +198,12 @@ def get_quote(quote_id: int):
             (quote_id,),
         ).fetchall()
 
-    return quote, lines, interventions
+        services = conn.execute(
+            "SELECT * FROM quote_services WHERE quote_id=? AND included=1 ORDER BY id",
+            (quote_id,),
+        ).fetchall()
+
+    return quote, lines, interventions, services
 
 
 
@@ -376,9 +381,9 @@ def exported_engine_hours(
     )
 
 
-def render_quote_html(quote, lines, interventions):
+def render_quote_html(quote, lines, interventions, services=()):
     currency = quote["currency"] or "EUR"
-    final_lines = build_final_parts(quote, lines)
+    final_lines = build_client_parts(quote, lines, services)
 
     detail_rows_parts = []
 
@@ -393,7 +398,7 @@ def render_quote_html(quote, lines, interventions):
             f"""
             <tr>
                 <td>{escape(str(translated_description or "-"))}</td>
-                <td>{number(line["quantity"])}</td>
+                <td>{number(line["quantity"], " L" if line.get("_final_generated") else "")}</td>
             </tr>
             """
         )
@@ -771,7 +776,7 @@ def render_quote_html(quote, lines, interventions):
 
 
 def export_quote_html(quote_id: int):
-    quote, lines, interventions = get_quote(quote_id)
+    quote, lines, interventions, services = get_quote(quote_id)
 
     if quote is None:
         print(f"Devis introuvable : ID {quote_id}")
@@ -780,7 +785,7 @@ def export_quote_html(quote_id: int):
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
     output_path = EXPORT_DIR / f"quote_{quote_id}.html"
 
-    html = render_quote_html(quote, lines, interventions)
+    html = render_quote_html(quote, lines, interventions, services)
     output_path.write_text(html, encoding="utf-8")
 
     print(f"Export HTML cree : {output_path}")

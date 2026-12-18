@@ -145,6 +145,7 @@ def calculate_parts_totals_with_dc(
     quote_id: int,
     fallback_total_parts: float,
     company_id=None,
+    excluded_fluid_ids=(),
 ):
     """
     Logique DC :
@@ -200,6 +201,9 @@ def calculate_parts_totals_with_dc(
     dealer_total = 0
     customer_total = 0
     used_lines = 0
+    excluded_fluid_ids = set(excluded_fluid_ids)
+    removed = {"catalog": 0.0, "dealer": 0.0, "customer": 0.0,
+               "dc_lines": 0, "line_ids": sorted(excluded_fluid_ids)}
 
     for line in lines:
         quantity = to_float(line["quantity"])
@@ -228,6 +232,16 @@ def calculate_parts_totals_with_dc(
             dealer_net = catalog_total
             customer_price = catalog_total
 
+        # Compute discounts exactly as before, then remove the same old
+        # contribution from the selected calculation basis. Keep source rows
+        # intact for historical/technical reporting and for undoing replacement.
+        if line["id"] in excluded_fluid_ids:
+            removed["catalog"] += catalog_total
+            removed["dealer"] += dealer_net
+            removed["customer"] += customer_price
+            if dc is not None and dc in discount_map:
+                removed["dc_lines"] += 1
+
         dealer_total += dealer_net
         customer_total += customer_price
 
@@ -241,12 +255,21 @@ def calculate_parts_totals_with_dc(
             (dealer_net, customer_price, line["id"]),
         )
 
-    conn.commit()
-
     if used_lines == 0:
-        return fallback_total_parts, fallback_total_parts, 0
+        # The existing fallback is the imported Overview amount, not the
+        # sum of detailed lines. In this branch no DC discount was applied.
+        if removed["catalog"] > 0 and removed["catalog"] > fallback_total_parts + 0.005:
+            raise ValueError("Montant des fluides importes a neutraliser superieur au total pieces importe.")
+        retained = fallback_total_parts - removed["catalog"]
+        if removed["catalog"] and retained < 0:
+            retained = 0.0  # sub-cent rounding only
+        conn.commit()
+        return retained, retained, 0, removed
 
-    return dealer_total, customer_total, used_lines
+    conn.commit()
+    return (dealer_total - removed["dealer"],
+            customer_total - removed["customer"],
+            used_lines - removed["dc_lines"], removed)
 
 
 
@@ -611,9 +634,9 @@ def apply_pricing(quote_id: int):
             quote_value(quote, "replace_imported_coolant", 0)
         )
 
-        imported_oil_present = conn.execute(
+        imported_oil_ids = {row[0] for row in conn.execute(
             """
-            SELECT 1
+            SELECT id
             FROM quote_lines
             WHERE quote_id = ?
               AND COALESCE(quantity, 0) > 0
@@ -623,14 +646,14 @@ def apply_pricing(quote_id: int):
                         '24567220', '24567221', '24567222', '54419768'
                     )
               )
-            LIMIT 1
             """,
             (quote_id,),
-        ).fetchone() is not None
+        )}
+        imported_oil_present = bool(imported_oil_ids)
 
-        imported_coolant_present = conn.execute(
+        imported_coolant_ids = {row[0] for row in conn.execute(
             """
-            SELECT 1
+            SELECT id
             FROM quote_lines
             WHERE quote_id = ?
               AND COALESCE(quantity, 0) > 0
@@ -642,10 +665,14 @@ def apply_pricing(quote_id: int):
                         '24712783', '22567261', '22567217'
                     )
               )
-            LIMIT 1
             """,
             (quote_id,),
-        ).fetchone() is not None
+        )}
+        imported_coolant_present = bool(imported_coolant_ids)
+        replaced_fluid_ids = (
+            (imported_oil_ids if replace_imported_oil else set())
+            | (imported_coolant_ids if replace_imported_coolant else set())
+        )
 
         oil_software_active = (
             not imported_oil_present
@@ -782,11 +809,12 @@ def apply_pricing(quote_id: int):
 
         contract_years = get_contract_year_count(total_hours, hours_per_year)
 
-        dealer_parts_total, selling_parts, dc_lines_used = calculate_parts_totals_with_dc(
+        dealer_parts_total, selling_parts, dc_lines_used, removed_fluids = calculate_parts_totals_with_dc(
             conn,
             quote_id,
             total_parts,
             company_id=company_id,
+            excluded_fluid_ids=replaced_fluid_ids,
         )
 
         # Si des lignes pièces avec DC existent, total_parts de référence devient le coût achat dealer.
@@ -796,6 +824,7 @@ def apply_pricing(quote_id: int):
         parts_rows = conn.execute(
             f"""
             SELECT
+                ql.id AS line_id,
                 ql.part_number,
                 ql.description,
                 ql.quantity,
@@ -841,6 +870,14 @@ def apply_pricing(quote_id: int):
                     1 - customer_price_total / reference_total
                 ) * 100
 
+            # Source amounts remain in quote_lines, but the live calculation
+            # trace must show zero retained value for a replaced line.
+            replaced = row["line_id"] in replaced_fluid_ids
+            if replaced:
+                dealer_net_total = 0.0
+                customer_price_total = 0.0
+                dealer_discount_percent = None
+                customer_discount_percent = None
             margin_amount = customer_price_total - dealer_net_total
             margin_percent = (
                 margin_amount / dealer_net_total * 100
@@ -851,7 +888,8 @@ def apply_pricing(quote_id: int):
             parts_trace.append(
                 {
                     "part_number": row["part_number"] or "",
-                    "description": row["description"] or "",
+                    "description": (row["description"] or "") + (" (remplace DQM)" if replaced else ""),
+                    "replaced_imported_fluid": replaced,
                     "quantity": quantity,
                     "imported_unit_price": imported_unit_price,
                     "imported_total_price": imported_total_price,
@@ -992,6 +1030,22 @@ def apply_pricing(quote_id: int):
                 (service_price, service["id"]),
             )
 
+        # Charge active DQM fluids once, including replacements whose old
+        # imported contribution was removed above, even without 2.1 or 2.2.
+        standalone_fluid_total = 0.0
+        if fluid_service_id is None:
+            standalone_fluid_total = fluid_total
+            if standalone_fluid_total > 0:
+                additional_services_total += standalone_fluid_total
+                services_trace.append({
+                    "service_id": "fluids",
+                    "service_name": "Fluides ajoutés (hors 2.1 / 2.2)",
+                    "source_excel": "Données DQM",
+                    "calculated_price": standalone_fluid_total,
+                    "amount_added_to_total": standalone_fluid_total,
+                    "exclusion_reason": "",
+                })
+
         # Indexation conforme à l'ancien Excel :
         # - Parts et labour sont indexés avec le coefficient cumulé de l'année finale du contrat.
         # - Misc, travel et other services ne sont pas indexés.
@@ -1102,6 +1156,7 @@ def apply_pricing(quote_id: int):
                 "customer_total_before_indexation": selling_parts,
                 "indexed_customer_total": indexed_parts,
                 "dc_lines_used": dc_lines_used,
+                "removed_imported_fluids": removed_fluids,
                 "factor": parts_factor,
                 "lines": parts_trace,
             },
@@ -1128,6 +1183,7 @@ def apply_pricing(quote_id: int):
             "fluids": {
                 "total": fluid_total,
                 "service_id": fluid_service_id,
+                "standalone_total": standalone_fluid_total,
                 "replace_overview": replace_overview_fluids,
                 "oil": {
                     "part_no": quote_value(quote, "oil_catalog_part_no", ""),
@@ -1240,7 +1296,7 @@ def apply_pricing(quote_id: int):
     print(f"Coolant remise supplementaire : {coolant_additional_discount_percent:.2f}%")
     print(f"Total fluides cout dealer : {fluid_dealer_total:.2f} {currency}")
     print(f"Total fluides prix client : {fluid_total:.2f} {currency}")
-    print(f"Service fluides : {fluid_service_id or 'aucun'}")
+    print(f"Service fluides : {fluid_service_id or ('hors 2.1 / 2.2' if standalone_fluid_total else 'aucun')}")
     print(f"Huile importee detectee : {'oui' if imported_oil_present else 'non'}")
     print(f"Huile importee neutralisee : {'oui' if replace_imported_oil else 'non'}")
     print(f"Coolant importe detecte : {'oui' if imported_coolant_present else 'non'}")

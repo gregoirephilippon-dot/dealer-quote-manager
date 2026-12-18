@@ -1522,6 +1522,7 @@ def home(request: Request):
             <td><strong>{margin_percent_txt}</strong></td>
             <td class="actions">
                 {editable_actions}
+                <a class="button secondary" href="/quote/{quote_id}/duplicate">Dupliquer</a>
 
                 <a class="button secondary"
                    href="/quote/{quote_id}/export">
@@ -1563,6 +1564,7 @@ def home(request: Request):
     <div class="card">
         <a class="button" href="/import">Importer un nouveau fichier Service Calculator</a>
         <a class="button green" href="/contracts">Contrats</a>
+        <a class="button secondary" href="/archives">Archives</a>
         <button class="button secondary" type="button" onclick="document.getElementById('feedbackModal').style.display='block'">Retour d'expérience</button>
     </div>
 
@@ -1687,6 +1689,61 @@ def instructions_page():
     </table>
     """
     return layout("Instructions", content)
+
+@app.get("/quote/{quote_id}/duplicate", response_class=HTMLResponse)
+def quote_duplicate_page(quote_id: int, request: Request):
+    login_response = require_login(request)
+    if login_response:
+        return login_response
+    with get_connection() as conn:
+        quote = get_quote_for_active_company_request(conn, quote_id, request)
+        if quote is None:
+            return quote_access_denied_response(quote_id)
+    return layout("Dupliquer une offre", f"""
+        <h2>Dupliquer l'offre #{quote_id}</h2>
+        <div class="card">
+            <p>Une nouvelle offre en brouillon sera créée dans votre société.
+            Les données de l'offre, les prestations et les options seront copiées.
+            Le contrat, les signatures et les documents existants ne seront pas copiés.</p>
+            <p>La nouvelle offre utilisera la Price List active.
+            Vérifiez les références et les paramètres, puis recalculez avant validation.</p>
+            <form method="post" action="/quote/{quote_id}/duplicate">
+                <button class="button green" type="submit">Créer la copie</button>
+                <a class="button secondary" href="/">Annuler</a>
+            </form>
+        </div>
+    """)
+
+
+@app.post("/quote/{quote_id}/duplicate")
+def quote_duplicate_submit(quote_id: int, request: Request):
+    login_response = require_login(request)
+    if login_response:
+        return login_response
+    from quote_duplicate import duplicate_quote
+    company_id = int(get_active_company_id_for_request(request))
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            new_id = duplicate_quote(conn, quote_id, company_id)
+        except LookupError:
+            return quote_access_denied_response(quote_id)
+    # No external calls, exports or recalculation on the original.
+    # Recalculate the copy using the existing draft pricing rules.
+    from apply_pricing import apply_pricing
+    try:
+        apply_pricing(new_id)
+    except CatalogOptionError as exc:
+        from html import escape
+        return HTMLResponse(layout("Copie à vérifier", f"""
+            <h2>Offre #{new_id} créée en brouillon</h2>
+            <div class="warning">{escape(str(exc))}</div>
+            <p>L'offre source est intacte. La copie doit être corrigée et recalculée.</p>
+            <a class="button" href="/quote/{new_id}/services">Corriger les options de la copie</a>
+            <a class="button secondary" href="/">Retour aux offres</a>
+        """), status_code=409)
+    return RedirectResponse(url=f"/quote/{new_id}/inputs", status_code=303)
+
 
 @app.get("/import", response_class=HTMLResponse)
 def import_page(request: Request):
@@ -1954,8 +2011,9 @@ def archives_page(request: Request):
         return login_response
 
     context = get_request_company_context(request)
+    if not context:
+        return company_context_required_page()
     company_id = int(context["company_id"])
-    can_view_dealer_exports = user_can_view_dealer_exports(request)
 
     with get_connection() as conn:
         rows = conn.execute(
@@ -1967,15 +2025,12 @@ def archives_page(request: Request):
             WHERE q.company_id = ? AND q.status = 'archived'
             ORDER BY q.created_at DESC
             """,
-            (company_id, today.isoformat(), limit_date.isoformat()),
+            (company_id,),
         ).fetchall()
 
     table_rows = ""
 
     for row in rows:
-        if str(row["status"] or "") == "archived":
-            continue
-
         quote_id = row["id"]
         customer = row["customer_name"] or "-"
         product = row["product_designation"] or row["product_name"] or "-"
@@ -1994,8 +2049,9 @@ def archives_page(request: Request):
             <td>{serial}</td>
             <td>{country}</td>
             <td>
-                <a class="button secondary" href="/quote/{quote_id}/restore-simple">Restaurer</a>
+                <a class="button secondary" href="/quote/{quote_id}/restore">Restaurer</a>
                 <a class="button green" href="/quote/{quote_id}/inputs">Voir</a>
+                <a class="button secondary" href="/quote/{quote_id}/duplicate">Dupliquer</a>
             </td>
         </tr>
         """
@@ -10533,6 +10589,7 @@ def export_quote(quote_id: int, request: Request):
 
     content = f"""
     <h2>Exports de l'offre #{quote_id}</h2>
+    <p><a class="button secondary" href="/quote/{quote_id}/duplicate">Dupliquer cette offre</a></p>
 
     <div class="card">
         <p>

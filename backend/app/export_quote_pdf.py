@@ -4,7 +4,7 @@ from pathlib import Path
 
 from database import get_connection, init_db
 from client_translation import translate_service_name_for_client
-from final_parts import build_final_parts
+from final_parts import build_client_parts
 from settings import get_settings_dict
 from pdf_detail_marker import detail_marker_drawing
 
@@ -638,7 +638,7 @@ def build_pdf(
     output_path: Path,
 ):
     currency = quote["currency"] or "EUR"
-    final_lines = build_final_parts(quote, lines)
+    final_lines = build_client_parts(quote, lines, services)
 
     technical_total_hours = safe_float(
         quote["total_hours"]
@@ -974,7 +974,7 @@ def build_pdf(
                 [
                     translated_description or "-",
                     detail_marker_drawing(line),
-                    number(line["quantity"]),
+                    number(line["quantity"], " L" if line.get("_final_generated") else ""),
                 ]
             )
 
