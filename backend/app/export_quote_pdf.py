@@ -1,4 +1,7 @@
 import sys
+import json
+import math
+from datetime import date
 from html import escape
 from pathlib import Path
 
@@ -165,6 +168,39 @@ def number(value, suffix=""):
     else:
         text = str(value)
     return f"{text}{suffix}"
+
+
+EARLY_TERMINATION_TEXT = (
+    "En cas de résiliation anticipée du contrat à l’initiative du client et/ou transfert de propriété, "
+    "avant son échéance contractuelle, une indemnité correspondant à 40 % "
+    "des sommes restant à échéance jusqu’au terme initialement prévu du "
+    "contrat sera due par le client."
+)
+
+
+def client_quote_date(quote, key):
+    # The explicit dates are optional, including on historical offers.
+    # Do not substitute the creation timestamp or today's date.
+    try:
+        value = quote[key] if key in quote.keys() else None
+        return date.fromisoformat(value).strftime("%d/%m/%Y") if value else "-"
+    except (ValueError, TypeError):
+        return "-"
+
+
+def includes_calculated_travel(quote):
+    # Read the saved pricing result, never recalculate using today's settings.
+    # Older offers without an exploitable trace do not prove travel is included.
+    if "pricing_trace_json" not in quote.keys():
+        return False
+    try:
+        trace = json.loads(quote["pricing_trace_json"] or "{}")
+        fees = trace.get("fees", {})
+        amounts = [float(fees.get(key) or 0) for key in
+                   ("travel_km_amount", "travel_time_amount")]
+        return any(math.isfinite(value) and value > 0 for value in amounts)
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return False
 
 
 def get_quote_data(quote_id: int):
@@ -368,6 +404,30 @@ def append_quote_cgv(story, cgv):
         )
 
 
+class ClientQuoteDocument(SimpleDocTemplate):
+    """Add the initials line only after the actual page content is known."""
+
+    def afterFlowable(self, flowable):
+        super().afterFlowable(flowable)
+        if getattr(flowable, "_dqm_signature_block", False):
+            self._dqm_signature_page = self.page
+
+    def afterPage(self):
+        super().afterPage()
+        if getattr(self, "_dqm_signature_page", None) == self.page:
+            return
+
+        canvas = self.canv
+        canvas.saveState()
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#667085"))
+        canvas.setStrokeColor(colors.HexColor("#667085"))
+        canvas.drawString(100 * mm, 12 * mm, "Paraphe :")
+        canvas.setLineWidth(0.5)
+        canvas.line(115 * mm, 11 * mm, 158 * mm, 11 * mm)
+        canvas.restoreState()
+
+
 def footer(canvas, doc):
     canvas.saveState()
     canvas.setFont("Helvetica", 8)
@@ -381,7 +441,20 @@ def add_kv_table(story, rows, col_widths=None):
     if col_widths is None:
         col_widths = [42 * mm, 58 * mm, 42 * mm, 58 * mm]
 
-    table = Table(rows, colWidths=col_widths)
+    # Wrap client/company values at the cell boundary, retaining their full text.
+    cell_styles = [
+        ParagraphStyle(
+            name=f"FirstPageCell{col}", fontName="Helvetica-Bold" if col % 2 == 0 else "Helvetica",
+            fontSize=8.5, leading=10.5, textColor=colors.HexColor("#1F2933"),
+        )
+        for col in range(4)
+    ]
+    cells = [
+        [Paragraph(escape(str(value if value is not None else "")).replace("\n", "<br/>"), cell_styles[col])
+         for col, value in enumerate(row)]
+        for row in rows
+    ]
+    table = Table(cells, colWidths=col_widths)
     table.setStyle(
         TableStyle(
             [
@@ -395,13 +468,13 @@ def add_kv_table(story, rows, col_widths=None):
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 6),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
             ]
         )
     )
     story.append(table)
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 4))
 
 
 def build_logo_block(quote):
@@ -681,12 +754,12 @@ def build_pdf(
                 source_hours_per_year
             )
 
-    doc = SimpleDocTemplate(
+    doc = ClientQuoteDocument(
         str(output_path),
         pagesize=A4,
         rightMargin=16 * mm,
         leftMargin=16 * mm,
-        topMargin=16 * mm,
+        topMargin=10 * mm,
         bottomMargin=18 * mm,
     )
 
@@ -714,6 +787,12 @@ def build_pdf(
             spaceAfter=7,
         )
     )
+    styles.add(ParagraphStyle(
+        name="FirstPageSection",
+        parent=styles["Section"],
+        spaceBefore=8,
+        spaceAfter=5,
+    ))
     styles.add(
         ParagraphStyle(
             name="Small",
@@ -749,16 +828,16 @@ def build_pdf(
             [
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("LINEBELOW", (0, 0), (-1, 0), 1, colors.HexColor("#D8C38A")),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
                 ("LEFTPADDING", (0, 0), (0, 0), 0),
                 ("RIGHTPADDING", (0, 0), (0, 0), 8),
             ]
         )
     )
     story.append(title_table)
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 4))
 
-    story.append(Paragraph("Informations client", styles["Section"]))
+    story.append(Paragraph("Informations client", styles["FirstPageSection"]))
     add_kv_table(
         story,
         [
@@ -769,9 +848,9 @@ def build_pdf(
         ],
     )
 
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 4))
 
-    story.append(Paragraph("Informations moteur", styles["Section"]))
+    story.append(Paragraph("Informations moteur", styles["FirstPageSection"]))
     add_kv_table(
         story,
         [
@@ -795,7 +874,7 @@ def build_pdf(
             selling_total / total_hours
         )
 
-    story.append(Paragraph("Synthese de l offre client", styles["Section"]))
+    story.append(Paragraph("Synthese de l offre client", styles["FirstPageSection"]))
     add_kv_table(
         story,
         [
@@ -805,10 +884,17 @@ def build_pdf(
         ],
     )
 
-    story.append(Paragraph("Cadre du contrat", styles["Section"]))
+    story.append(Paragraph("Cadre du contrat", styles["FirstPageSection"]))
     contract_info_rows = [
         ["Type de contrat", "Maintenance pieces et service", "Document", "Offre client"],
+        ["Date de l’offre", client_quote_date(quote, "offer_date"),
+         "Début du contrat", client_quote_date(quote, "contract_start_date")],
     ]
+
+    is_tacit_renewal = (
+        "tacit_renewal_enabled" in quote.keys() and quote["tacit_renewal_enabled"] == 1
+    )
+    contract_info_rows.append(["Tacite reconduction", "Oui" if is_tacit_renewal else "Non", "", ""])
 
     extra_warranty_enabled = (
         bool(quote["extra_warranty_enabled"])
@@ -816,19 +902,43 @@ def build_pdf(
         else False
     )
 
+    contract_info_rows.append(
+        ["Garantie standard", "2 ans ou 2 000 heures", "Échéance", "Au premier terme échu"]
+    )
+
     if extra_warranty_enabled:
         contract_info_rows.append(
-            ["Garantie supplementaire", "1 an", "Limite fonctionnement", "4000 heures moteur"]
+            ["Garantie supplémentaire", "1 an ou 1 000 heures", "Échéance", "Au premier terme échu"]
         )
 
-    contract_info_rows.append(
-        ["Perimetre", "Selon services inclus ci-dessous", "Validation", "Sous reserve technique"]
-    )
+    if includes_calculated_travel(quote):
+        contract_info_rows.append(
+            ["Déplacements", "Inclus", "", ""]
+        )
 
     add_kv_table(
         story,
         contract_info_rows,
     )
+
+    # Quote-time meter is separate from the operational contract meter.
+    offer_meter = number(
+        quote["current_engine_hours"] if "current_engine_hours" in quote.keys() else None, " h"
+    )
+    meter_style = ParagraphStyle(
+        name="OfferMeter", parent=styles["Normal"], fontName="Helvetica",
+        fontSize=8.5, leading=11, textColor=colors.HexColor("#1F2933"),
+    )
+    story.append(KeepTogether([
+        Spacer(1, 8),
+        Paragraph("<b>Nombre d’heures moteur à la date de l’offre :</b> " + escape(offer_meter), meter_style),
+        Spacer(1, 4),
+        Paragraph("En fonction du délai d’acceptation de l’offre, le compteur devra être renseigné et le concessionnaire se réserve le droit de réviser son offre.", meter_style),
+    ]))
+
+    # Commercial summary ends on page 1. Technical details begin on page 2,
+    # even when there are no selected services.
+    story.append(PageBreak())
 
     if services:
         story.append(Paragraph("Services inclus", styles["Section"]))
@@ -836,8 +946,11 @@ def build_pdf(
         for service in services:
             service_data.append(
                 [
-                    translate_service_name_for_client(
-                        service["service_name"] or ""
+                    (
+                        "Contrôle de l’EATS (contrôle des suies dans l’échappement)"
+                        if str(service["service_id"] or "").strip().replace(",", ".") == "3.2"
+                        and service["service_group"] != "Options"
+                        else translate_service_name_for_client(service["service_name"] or "")
                     ),
                 ]
             )
@@ -1097,6 +1210,10 @@ def build_pdf(
         )
     )
 
+    # ReportLab reports flowables after they actually render. The mark is
+    # read at page end, including when KeepTogether moves the block.
+    signature_table._dqm_signature_block = True
+
     story.append(
         KeepTogether(
             [
@@ -1112,6 +1229,14 @@ def build_pdf(
     append_quote_cgv(
         story,
         cgv,
+    )
+
+    story.append(
+        KeepTogether([
+            Spacer(1, 10),
+            Paragraph("Résiliation anticipée", styles["Section"]),
+            Paragraph(escape(EARLY_TERMINATION_TEXT), styles["BodyText"]),
+        ])
     )
 
     doc.build(

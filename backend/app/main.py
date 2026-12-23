@@ -465,7 +465,7 @@ def layout(title, content):
         th {{ background: #102033; color: white; padding: 9px; text-align: left; }}
         td {{ border-bottom: 1px solid #e5e7eb; padding: 7px; vertical-align: top; }}
         tr:nth-child(even) td {{ background: #fafafa; }}
-        input[type=file], input[type=number], input[type=text], select {{ padding: 8px; border: 1px solid #d0d5dd; border-radius: 8px; width: 100%; box-sizing: border-box; }}
+        input[type=file], input[type=number], input[type=text], input.quote-date-field, select {{ padding: 8px; border: 1px solid #d0d5dd; border-radius: 8px; width: 100%; box-sizing: border-box; }}
         input[type=checkbox] {{ transform: scale(1.2); }}
         label {{ display: block; font-size: 13px; color: #344054; margin-bottom: 10px; }}
         button, .button {{ display: inline-block; background: #102033; color: white; border: 0; padding: 10px 14px; border-radius: 8px; text-decoration: none; cursor: pointer; font-weight: bold; margin-right: 6px; }}
@@ -2129,6 +2129,10 @@ def ensure_quote_fluid_columns():
         ("travel_round_trips_per_intervention", "REAL DEFAULT 1"),
         ("equipment_moved", "INTEGER DEFAULT 0"),
         ("extra_warranty_enabled", "INTEGER DEFAULT 0"),
+        ("offer_date", "TEXT"),
+        ("engine_commissioning_date", "TEXT"),
+        ("contract_start_date", "TEXT"),
+        ("tacit_renewal_enabled", "INTEGER DEFAULT 0"),
     ]
 
     with get_connection() as conn:
@@ -2139,6 +2143,29 @@ def ensure_quote_fluid_columns():
             except Exception:
                 pass
 
+
+
+def normalize_optional_quote_date(value):
+    from datetime import date
+
+    value = (value or "").strip()
+    if not value:
+        return None
+    parsed = date.fromisoformat(value)
+    if parsed.isoformat() != value:
+        raise ValueError("Format de date invalide")
+    return value
+
+
+def quote_date_value(quote, key):
+    # Old offers have no date; tolerate old schemas until the inputs page
+    # creates the optional columns, and never render invalid HTML values.
+    if key not in quote.keys():
+        return ""
+    try:
+        return normalize_optional_quote_date(quote[key]) or ""
+    except (ValueError, TypeError):
+        return ""
 
 
 def get_import_control_html(conn, quote):
@@ -2737,16 +2764,18 @@ def quote_inputs_page(quote_id: int, request: Request):
             <label>Nom produit<input type="text" name="product_name" value="{quote['product_name'] or ''}"></label>
             <label>Pays<input type="text" name="country" value="{quote['country'] or ''}"></label>
             <label>Statut<select name="status">
-                <option value="draft" {'selected' if quote['status'] == 'draft' else ''}>draft</option>
-                <option value="sent" {'selected' if quote['status'] == 'sent' else ''}>sent</option>
-                <option value="accepted" {'selected' if quote['status'] == 'accepted' else ''}>accepted</option>
-                <option value="refused" {'selected' if quote['status'] == 'refused' else ''}>refused</option>
-                <option value="archived" {'selected' if quote['status'] == 'archived' else ''}>archived</option>
+                <option value="draft" {'selected' if quote['status'] == 'draft' else ''}>Brouillon</option>
+                <option value="sent" {'selected' if quote['status'] == 'sent' else ''}>Envoyé</option>
+                <option value="accepted" {'selected' if quote['status'] == 'accepted' else ''}>Accepté</option>
+                <option value="refused" {'selected' if quote['status'] == 'refused' else ''}>Refusé</option>
+                <option value="archived" {'selected' if quote['status'] == 'archived' else ''}>Archivé</option>
             </select></label>
+            <label>Date d’établissement de l’offre<input type="date" class="quote-date-field" name="offer_date" value="{quote_date_value(quote, 'offer_date')}"></label>
+            <label>Date de mise en service du moteur<input type="date" class="quote-date-field" name="engine_commissioning_date" value="{quote_date_value(quote, 'engine_commissioning_date')}"></label>
         </div>
         <h3>Contrat & coûts importés</h3>
         <div class="card grid">
-            <label>Duree contrat calculee<input type="number" step="0.01" value="{fmt_number(contract_years)}" disabled></label>
+            <label>Durée du contrat en années<input type="number" step="1" value="{format(contract_years, '.0f') if contract_years != '' else ''}" disabled></label>
             <label>Heures moteur contrat<input type="number" step="0.01" name="total_hours" value="{fmt_number(displayed_total_hours)}" {"readonly" if quote["import_id"] is not None else ""}></label>
             <label>Compteur moteur actuel<input type="number" step="0.01" min="0" name="current_engine_hours" value="{'' if quote['current_engine_hours'] is None else fmt_number(quote['current_engine_hours'])}" placeholder="Compteur reel de la machine"></label>
             <label>Heures moteur par an<input type="number" step="0.01" name="hours_per_year" value="{fmt_number(displayed_hours_per_year)}" {"readonly" if quote["import_id"] is not None else ""}></label>
@@ -2754,6 +2783,14 @@ def quote_inputs_page(quote_id: int, request: Request):
             <label>Coût total pièces<input type="number" step="0.01" name="total_parts" value="{fmt_number(quote['total_parts'])}"></label>
             <label>Coût total main-d’œuvre<input type="number" step="0.01" name="total_labour" value="{fmt_number(quote['total_labour'])}" readonly></label>
             <label>Coût divers<input type="number" step="0.01" name="total_misc" value="{fmt_number(quote['total_misc'])}"></label>
+            <label>Date de début du contrat<input type="date" class="quote-date-field" name="contract_start_date" value="{quote_date_value(quote, 'contract_start_date')}"></label>
+
+            <label>Contrat à tacite reconduction
+                <select name="tacit_renewal_enabled">
+                    <option value="0" {"selected" if quote["tacit_renewal_enabled"] != 1 else ""}>Non</option>
+                    <option value="1" {"selected" if quote["tacit_renewal_enabled"] == 1 else ""}>Oui</option>
+                </select>
+            </label>
 
             {maintenance_schedule_html}
 
@@ -3274,6 +3311,10 @@ def save_quote_inputs(
     product_name: str = Form(""),
     country: str = Form(""),
     status: str = Form("draft"),
+    offer_date: str = Form(""),
+    engine_commissioning_date: str = Form(""),
+    contract_start_date: str = Form(""),
+    tacit_renewal_enabled: str | None = Form(None),
     total_hours: float = Form(0),
     current_engine_hours: float | None = Form(None),
     hours_per_year: float = Form(0),
@@ -3317,6 +3358,19 @@ def save_quote_inputs(
         quote = get_quote_for_active_company_request(conn, quote_id, request)
         if quote is None:
             return quote_access_denied_response(quote_id)
+
+        try:
+            offer_date = normalize_optional_quote_date(offer_date)
+            engine_commissioning_date = normalize_optional_quote_date(engine_commissioning_date)
+            contract_start_date = normalize_optional_quote_date(contract_start_date)
+        except (ValueError, TypeError):
+            return HTMLResponse(
+                layout("Date invalide", f"""
+                    <div class="card warning">Une date saisie est invalide. Les données existantes sont conservées.</div>
+                    <p><a class="button" href="/quote/{quote_id}/inputs">Retour aux données</a></p>
+                """),
+                status_code=400,
+            )
 
         # Pour un devis importe, les donnees techniques de maintenance
         # restent celles du fichier Service Calculator original.
@@ -3438,6 +3492,7 @@ def save_quote_inputs(
                 customer_email=?,
                 customer_siret=?,
                 product_designation=?, engine_serial_number=?, product_name=?, country=?, status=?,
+                offer_date=?, engine_commissioning_date=?, contract_start_date=?, tacit_renewal_enabled=?,
                 total_hours=?, current_engine_hours=?, hours_per_year=?, labour_rate=?, total_parts=?, total_labour=?, total_misc=?,
                 travel_distance_one_way_km=?,
                 travel_time_one_way_hours=?,
@@ -3472,6 +3527,7 @@ def save_quote_inputs(
              customer_email.strip(),
              customer_siret.strip(),
              product_designation.strip(), engine_serial_number.strip(), product_name.strip(), country.strip(), status,
+             offer_date, engine_commissioning_date, contract_start_date, 1 if tacit_renewal_enabled == "1" else 0,
              total_hours, (max(0, current_engine_hours) if current_engine_hours is not None else None), hours_per_year, labour_rate, total_parts, total_labour, total_misc,
              max(0, travel_distance_one_way_km or 0),
              max(0, travel_time_one_way_hours or 0),
@@ -7230,7 +7286,8 @@ def create_contract_page(quote_id: int, request: Request):
 
     from datetime import date, timedelta
 
-    today = date.today()
+    selected_start = quote_date_value(quote, "contract_start_date")
+    proposed_start_date = date.fromisoformat(selected_start) if selected_start else date.today()
 
     total_hours = float(quote["total_hours"] or 0)
     hours_per_year = float(quote["hours_per_year"] or 0)
@@ -7314,7 +7371,7 @@ def create_contract_page(quote_id: int, request: Request):
         contract_years = total_hours / hours_per_year
 
         planned_end_date = (
-            today
+            proposed_start_date
             + timedelta(days=contract_years * 365.25)
         ).isoformat()
 
@@ -7409,7 +7466,7 @@ def create_contract_page(quote_id: int, request: Request):
                     id="start_date"
                     type="date"
                     name="start_date"
-                    value="{today.isoformat()}"
+                    value="{proposed_start_date.isoformat()}"
                     required
                     onchange="updateContractPreview()"
                 >
